@@ -1,0 +1,174 @@
+trigger:
+  branches:
+    include:
+    - main
+pr: none
+
+resources:
+  repositories:
+    - repository: app
+      type: githubenterprise
+      endpoint: https://github.com
+      name: Project_x/App
+      ref: main
+      trigger:
+       branches:
+         include:
+           - main
+           - develop
+           - test
+
+variables:
+  - template: appdeployment_vars.yml
+
+  
+pool:
+  vmImage: "ubuntu-latest"
+
+jobs:
+  - job: PrepareAppFiles
+    displayName: "App deployment to Azure Web App"
+    steps:
+      - checkout: app
+
+      - task: AzureCLI@2
+        displayName: "Getting all credentials"
+        inputs:
+          azureSubscription: ${{ variables.serviceConnectionName }}
+          scriptType: 'bash'
+          scriptLocation: 'inlineScript'
+          inlineScript: |
+            az account show
+
+            export AZURE_OPENAI_ENDPOINT=$(az cognitiveservices account show \
+              --name $OPEN_AI_NAME \
+              --resource-group $RESOURCE_GROUP \
+              --query properties.endpoint \
+              --output tsv)
+
+            export AZURE_OPENAI_API_KEY=$(az cognitiveservices account keys list \
+              --name $OPEN_AI_NAME \
+              --resource-group $RESOURCE_GROUP \
+              --query key1 \
+              --output tsv)
+
+            export CONNECTION_STRING=$(az storage account show-connection-string \
+            --resource-group $RESOURCE_GROUP \
+            --name difsandboxnew \
+            --query connectionString)
+
+            cat > .env <<EOF
+            AZURE_OPENAI_ENDPOINT='$AZURE_OPENAI_ENDPOINT'
+            AZURE_OPENAI_API_KEY='$AZURE_OPENAI_API_KEY'
+            AZURE_API_VERSION='$AZURE_API_VERSION'
+            CONNECTION_STRING='$CONNECTION_STRING'
+            CONTAINER_NAME='$CONTAINER_NAME'
+            EOF
+
+      - script: |
+          sudo apt-get update
+          sudo apt-get install ca-certificates curl
+          sudo install -m 0755 -d /etc/apt/keyrings
+          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+          echo \
+            "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \
+            $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+            sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+          sudo apt-get update
+
+          sudo apt-get install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        displayName: "Docker installation"
+
+      - script: |
+          cat > Dockerfile <<EOF
+          from python:3.11.9
+          expose 8501
+          cmd mkdir -p /app
+          WORKDIR /app
+          copy requirements.txt ./requirements.txt
+          run pip3 install -r requirements.txt
+          copy . .
+          ENTRYPOINT ["streamlit", "run"]
+          CMD ["homepage.py"]
+          EOF
+        displayName: "Preparation of Dockerfile"
+        
+      - script: |
+          python -m venv env
+          source env/bin/activate
+          pip install -r requirements.txt
+        displayName: "Virtual env and dependencies installation"
+
+      - task: AzureCLI@2
+        displayName: "Logging into Azure ACR, building docker image and pushing it"
+        inputs:
+          azureSubscription: ${{ variables.serviceConnectionName2 }}
+          scriptType: 'bash'
+          scriptLocation: 'inlineScript'
+          inlineScript: |
+            az account show
+
+            export ACR_USERNAME=$(az acr credential show \
+              --name $ACR_RESOURCE_NAME \
+              --query username -o tsv)
+
+            export ACR_PASSWORD=$(az acr credential show \
+              --name $ACR_RESOURCE_NAME \
+              --query 'passwords[0].value' -o tsv)
+
+            docker login $ACR_RESOURCE_NAME.azurecr.io -u $ACR_USERNAME -p $ACR_PASSWORD
+
+            # tag_with_timestamp=$(date +%Y-%m-%d_%H-%M-%S)
+            # tag_latest=latest
+
+            BRANCH_NAME="$(branchName)"
+            
+            TIMESTAMP=$(date +%Y-%m-%d_%H-%M-%S)
+            TAG=""
+            TAG_WITH_TIMESTAMP=""
+            TAG_LATEST=""
+
+            if [ "$BRANCH_NAME" = "main" ]; then
+                TAG="prd"
+                echo "Setting TAG to PRD for main branch"
+            elif [ "$BRANCH_NAME" = "test" ]; then
+                TAG="uat"
+                echo "Setting TAG to UAT for test branch"
+            elif [ "$BRANCH_NAME" = "develop" ]; then
+                TAG="dev"
+                echo "Setting TAG to DEV for develop branch"
+            else
+                echo "Branch $BRANCH_NAME is not configured for Docker image building"
+                exit 0
+            fi
+
+            source env/bin/activate
+            
+            if [ -n "$TAG" ]; then
+                TAG_WITH_TIMESTAMP="${TAG}_${TIMESTAMP}"
+                TAG_LATEST="${TAG}_latest"
+
+                docker build --pull --rm -f "Dockerfile" -t "app_name:${TAG_LATEST}" "."
+                
+                docker tag "app_name:${TAG_LATEST}" "$ACR_RESOURCE_NAME.azurecr.io/app_name:${TAG_WITH_TIMESTAMP}"
+                docker tag "app_name:${TAG_LATEST}" "$ACR_RESOURCE_NAME.azurecr.io/app_name:${TAG_LATEST}"
+                
+                # Push both versions to Azure Container Registry
+                docker push "$ACR_RESOURCE_NAME.azurecr.io/app_name:${TAG_WITH_TIMESTAMP}"
+                docker push "$ACR_RESOURCE_NAME.azurecr.io/app_name:${TAG_LATEST}"
+                
+                echo "Successfully built and pushed Docker images for $BRANCH_NAME branch"
+                echo "Tags pushed: ${TAG_WITH_TIMESTAMP}, ${TAG_LATEST}"
+            fi
+
+            # source env/bin/activate
+
+            # docker build --pull --rm -f "Dockerfile" -t app_name:$tag_latest "."
+            # docker tag app_name:$tag_latest $ACR_RESOURCE_NAME.azurecr.io/app_name:$tag_with_timestamp
+            # docker tag app_name:$tag_latest $ACR_RESOURCE_NAME.azurecr.io/app_name:$tag_latest
+            # docker push $ACR_RESOURCE_NAME.azurecr.io/app_name:$tag_with_timestamp
+            # docker push $ACR_RESOURCE_NAME.azurecr.io/app_name:$tag_latest
+
+            # echo "This version has timestamp of " $tag_with_timestamp

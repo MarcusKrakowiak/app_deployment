@@ -1,0 +1,15 @@
+variables:
+  - name: serviceConnectionName
+    value: "svc_conn_name"
+  - name: serviceConnectionName2
+    value: "svc_conn_name_2"
+  - name: ACR_RESOURCE_NAME
+    value: "acr_resource_name"
+  - name: AZURE_API_VERSION
+    value: "2024-05-01-preview"
+  - name: OPEN_AI_NAME
+    value: "open_ai_name"
+  - name: RESOURCE_GROUP
+    value: "resource_group_name"
+  - name: branchName
+    value: $[ replace(variables['Build.SourceBranch'], 'refs/heads/', '') ]
